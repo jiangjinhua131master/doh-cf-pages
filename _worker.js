@@ -3,7 +3,7 @@
  * 零 KV / 纯内存 ARC 缓存 / 上游限速退避与竞速 / EDNS (ECS) 支持
  */
 
-const DNS_PATH = '/dns-query';
+const DNS_PATH = '/doh-munka';
 const ECS_ENABLED = true;
 const ECS_V4 = 24;
 const ECS_V6 = 56;
