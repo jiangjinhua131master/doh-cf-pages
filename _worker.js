@@ -1,559 +1,654 @@
 /**
- * 纯内存高效 DoH Proxy for Cloudflare Workers / Pages
- * 特性：零 KV 依赖 / 自定义 DNS 路径 / 多上游并发竞速 / EWMA 健康惩罚 / LRU 缓存 / 二进制 ECS 注入
+ * Cloudflare Pages DoH Proxy (_worker.js)
+ * 特性：零 KV 依赖 / ARC 自适应缓存 / 多上游健康竞速与限速退避 / 二进制 EDNS (ECS) 支持
  */
 
-// 1. 基础路由与路径配置
-const DNS_PATH = '/doh-munka';                                                    // 自定义 DNS 路径（修改此路径防扫）
-const ECS_ENABLED = true;                                                          // 是否透传 EDNS Client Subnet (ECS)
-const ECS_DEFAULT_PREFIX_V4 = 24;                                           // IPv4 默认掩码前缀
-const ECS_DEFAULT_PREFIX_V6 = 56;                                           // IPv6 默认掩码前缀
+// ==================== 1. 基础配置 ====================
+const DNS_PATH = '/dns-query';          // DoH 路径（建议修改为不易被扫描的路径，如 /your-secret-dns）
+const ECS_ENABLED = true;               // 是否启用 EDNS Client Subnet (ECS)
+const ECS_PREFIX_V4 = 24;               // IPv4 默认掩码前缀
+const ECS_PREFIX_V6 = 56;               // IPv6 默认掩码前缀
+const UPSTREAM_TIMEOUT_MS = 3500;       // 单次上游请求超时 (ms)
 
-// 2. 上游 DoH 服务器池（按需增减）
+// 上游 DoH 池（包含 Cloudflare、Google、阿里云、腾讯云）
 const UPSTREAM_DNS = [
-  'https://cloudflare-dns.com/dns-query',
+  'https://dns.alidns.com/dns-query',
+  'https://doh.pub/dns-query',
   'https://dns.google/dns-query',
-  'https://dns.alidns.com/dns-query'
+  'https://cloudflare-dns.com/dns-query'
 ];
 
-// 3. 上游健康度与延迟状态追踪
-const upstreamStats = UPSTREAM_DNS.map(url => ({
+// 上游健康度与限速退避状态
+const upstreamStats = UPSTREAM_DNS.map((url) => ({
   url,
-  latency: 50,      // 初始估算延迟 (ms)
-  fails: 0,        // 连续失败/限速计数
-  penaltyUntil: 0  // 惩罚截至时间戳
+  latency: 60,        // 初始估算延迟 (ms)
+  fails: 0,           // 连续失败/限速计数
+  penaltyUntil: 0     // 惩罚截止时间戳 (ms)
 }));
 
-// 4. 内存 LRU 缓存 (无需 KV)
-const MAX_CACHE_SIZE = 1000;
-const dnsCache = new Map();
+// ==================== 2. 纯内存 ARC 缓存（零 KV） ====================
+// ARC 维护四个逻辑列表：T1(近期访问一次)、T2(频繁访问 >=2 次)、B1(T1 淘汰幽灵记录)、B2(T2 淘汰幽灵记录)
+const ARC_CAPACITY = 1024;
+let pTarget = 0; // T1 目标大小自适应参数
+const arcT1 = new Map(); // key -> { data: ArrayBuffer, expireAt: number }
+const arcT2 = new Map(); // key -> { data: ArrayBuffer, expireAt: number }
+const arcB1 = new Set(); // 仅记录 key（幽灵淘汰历史）
+const arcB2 = new Set(); // 仅记录 key（幽灵淘汰历史）
 
-function getCache(key) {
-  const item = dnsCache.get(key);
-  if (!item) return null;
-  if (Date.now() > item.expireAt) {
-    dnsCache.delete(key);
+function cleanupExpired(map, key) {
+  const entry = map.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expireAt) {
+    map.delete(key);
     return null;
   }
-  // 刷新 LRU 顺序
-  dnsCache.delete(key);
-  dnsCache.set(key, item);
-  return item.data;
+  return entry;
 }
 
-function setCache(key, data, ttlSeconds) {
-  if (dnsCache.size >= MAX_CACHE_SIZE) {
-    const oldestKey = dnsCache.keys().next().value;
-    dnsCache.delete(oldestKey);
+function trimGhostList(ghostSet, maxLen) {
+  while (ghostSet.size > maxLen) {
+    const oldest = ghostSet.values().next().value;
+    ghostSet.delete(oldest);
   }
-  const effectiveTTL = Math.max(10, Math.min(ttlSeconds || 60, 3600));
-  dnsCache.set(key, {
-    data,
-    expireAt: Date.now() + effectiveTTL * 1000
-  });
 }
 
-// 5. 动态上游选择算法
-function getBestUpstreams(count = 2) {
+function replaceArc(inB2) {
+  if (arcT1.size > 0 && ((inB2 && arcT1.size === pTarget) || arcT1.size > pTarget)) {
+    const oldestKey = arcT1.keys().next().value;
+    arcT1.delete(oldestKey);
+    arcB1.add(oldestKey);
+    trimGhostList(arcB1, ARC_CAPACITY);
+  } else if (arcT2.size > 0) {
+    const oldestKey = arcT2.keys().next().value;
+    arcT2.delete(oldestKey);
+    arcB2.add(oldestKey);
+    trimGhostList(arcB2, ARC_CAPACITY);
+  } else if (arcT1.size > 0) {
+    const oldestKey = arcT1.keys().next().value;
+    arcT1.delete(oldestKey);
+    arcB1.add(oldestKey);
+    trimGhostList(arcB1, ARC_CAPACITY);
+  }
+}
+
+function arcGet(key) {
+  // 命中 T1 -> 晋升至 T2
+  const e1 = cleanupExpired(arcT1, key);
+  if (e1) {
+    arcT1.delete(key);
+    arcT2.set(key, e1);
+    return { data: e1.data, tier: 'ARC-T1->T2' };
+  }
+
+  // 命中 T2 -> 刷新至 T2 最新位置
+  const e2 = cleanupExpired(arcT2, key);
+  if (e2) {
+    arcT2.delete(key);
+    arcT2.set(key, e2);
+    return { data: e2.data, tier: 'ARC-T2' };
+  }
+
+  return null;
+}
+
+function arcPut(key, data, ttlSeconds) {
+  const ttl = Math.max(10, Math.min(Number(ttlSeconds) || 60, 3600));
+  const entry = { data, expireAt: Date.now() + ttl * 1000 };
+
+  // 若已在 T1 或 T2 中，直接更新
+  if (arcT1.has(key)) {
+    arcT1.delete(key);
+    arcT1.set(key, entry);
+    return;
+  }
+  if (arcT2.has(key)) {
+    arcT2.delete(key);
+    arcT2.set(key, entry);
+    return;
+  }
+
+  // 幽灵命中 B1：增大 pTarget，偏向近期性
+  if (arcB1.has(key)) {
+    const delta = Math.max(1, Math.floor(arcB2.size / Math.max(1, arcB1.size)));
+    pTarget = Math.min(ARC_CAPACITY, pTarget + delta);
+    arcB1.delete(key);
+    while (arcT1.size + arcT2.size >= ARC_CAPACITY) {
+      replaceArc(false);
+    }
+    arcT2.set(key, entry);
+    return;
+  }
+
+  // 幽灵命中 B2：减小 pTarget，偏向频次性
+  if (arcB2.has(key)) {
+    const delta = Math.max(1, Math.floor(arcB1.size / Math.max(1, arcB2.size)));
+    pTarget = Math.max(0, pTarget - delta);
+    arcB2.delete(key);
+    while (arcT1.size + arcT2.size >= ARC_CAPACITY) {
+      replaceArc(true);
+    }
+    arcT2.set(key, entry);
+    return;
+  }
+
+  // 全新缓存项：放入 T1
+  const totalT1B1 = arcT1.size + arcB1.size;
+  if (totalT1B1 >= ARC_CAPACITY) {
+    if (arcT1.size < ARC_CAPACITY) {
+      trimGhostList(arcB1, Math.max(0, ARC_CAPACITY - arcT1.size));
+      replaceArc(false);
+    } else {
+      const oldestT1 = arcT1.keys().next().value;
+      arcT1.delete(oldestT1);
+    }
+  } else {
+    const totalAll = arcT1.size + arcT2.size + arcB1.size + arcB2.size;
+    if (totalAll >= ARC_CAPACITY) {
+      if (totalAll >= 2 * ARC_CAPACITY) {
+        trimGhostList(arcB2, Math.max(0, ARC_CAPACITY - arcT1.size - arcT2.size - arcB1.size));
+      }
+      replaceArc(false);
+    }
+  }
+
+  arcT1.set(key, entry);
+}
+
+// ==================== 3. 弹性调度与限速退避 ====================
+function selectUpstreams(count = 2) {
   const now = Date.now();
-  return upstreamStats
-    .map(item => {
-      let score = item.latency;
-      if (now < item.penaltyUntil) score += 2000; // 处于惩罚期时赋予极高权重避开
-      return { ...item, score };
-    })
-    .sort((a, b) => a.score - b.score)
-    .slice(0, count);
+  const scored = upstreamStats.map((item) => {
+    const penalized = now < item.penaltyUntil;
+    // 惩罚期内大幅增加分值以避开限速/故障节点，但仍保留极小概率探测恢复
+    const penaltyWeight = penalized ? 2500 + item.fails * 500 : item.fails * 120;
+    const jitter = Math.random() * 15; // 轻微抖动避免惊群
+    return {
+      ...item,
+      penalized,
+      score: item.latency + penaltyWeight + jitter
+    };
+  });
+
+  scored.sort((a, b) => a.score - b.score);
+
+  // 确保至少选出 count 个（若全部处于惩罚期，则挑惩罚最早结束或延迟最低的）
+  const chosen = scored.slice(0, Math.min(count, scored.length));
+  return chosen;
 }
 
-function updateUpstreamStat(url, duration, isSuccess) {
-  const stat = upstreamStats.find(s => s.url === url);
+function recordUpstreamResult(url, durationMs, ok, statusCode = 0) {
+  const stat = upstreamStats.find((s) => s.url === url);
   if (!stat) return;
-  if (isSuccess) {
-    stat.latency = Math.round(stat.latency * 0.7 + duration * 0.3); // EWMA 指数移动平均
+
+  // 429、503 或网络异常均视为限速/不可用信号
+  const isRateLimitedOrError = !ok || statusCode === 429 || statusCode === 503 || statusCode >= 500;
+
+  if (!isRateLimitedOrError) {
+    stat.latency = Math.round(stat.latency * 0.7 + Math.max(1, durationMs) * 0.3);
     stat.fails = Math.max(0, stat.fails - 1);
+    if (stat.fails === 0 && Date.now() >= stat.penaltyUntil) {
+      stat.penaltyUntil = 0;
+    }
   } else {
     stat.fails += 1;
-    stat.penaltyUntil = Date.now() + Math.min(stat.fails * 10000, 60000); // 阶梯式惩罚
+    const backoffMs = statusCode === 429
+      ? Math.min(stat.fails * 20000, 120000) // 429 限速更长退避
+      : Math.min(stat.fails * 10000, 60000);
+    stat.penaltyUntil = Date.now() + backoffMs;
   }
 }
 
-// 6. 辅助常量与自定义解析配置
+// ==================== 4. 自定义解析配置 ====================
 const CONTENT_TYPE_DNS = 'application/dns-message';
 const CONTENT_TYPE_JSON = 'application/dns-json';
 
-let customDnsCache = { text: null, map: null };
-function getCustomDns(env) {
-  const raw = env.CUSTOM_DNS || '';
-  if (customDnsCache.map && customDnsCache.text === raw) return customDnsCache.map;
+let customDnsCache = { raw: null, map: null };
+function getCustomDnsMap(env) {
+  const raw = (env && env.CUSTOM_DNS) ? String(env.CUSTOM_DNS) : '';
+  if (customDnsCache.map && customDnsCache.raw === raw) {
+    return customDnsCache.map;
+  }
   const map = new Map();
-  for (const item of raw.split(',')) {
-    const line = item.trim();
-    if (!line) continue;
-    const parts = line.split(/\s+/);
-    if (parts.length === 2 && /^\d+\.\d+\.\d+\.\d+$/.test(parts[1])) {
-      map.set(parts[0].toLowerCase(), parts[1]);
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const tokens = trimmed.split(/\s+/);
+    if (tokens.length === 2 && /^\d{1,3}(\.\d{1,3}){3}$/.test(tokens[1])) {
+      map.set(tokens[0].toLowerCase().replace(/\.$/, ''), tokens[1]);
     }
   }
-  customDnsCache = { text: raw, map };
+  customDnsCache = { raw, map };
   return map;
 }
 
+// ==================== 5. 主入口 ====================
 export default {
-  async fetch(request, env, ctx) {
-    const { method, headers, url } = request;
-    const { pathname, searchParams } = new URL(url);
+  async fetch(request, env) {
+    const urlObj = new URL(request.url);
+    const { pathname, searchParams } = urlObj;
+    const method = request.method.toUpperCase();
 
-    // 非自定义 DNS 路径且无 dns 参数时返回简单提示或 404
-    if (pathname !== DNS_PATH && !searchParams.has('dns')) {
+    const isDohRequest =
+      pathname === DNS_PATH ||
+      (method === 'GET' && searchParams.has('dns')) ||
+      (method === 'GET' && (request.headers.get('Accept') || '').includes(CONTENT_TYPE_JSON) && searchParams.has('name'));
+
+    if (!isDohRequest) {
       if (pathname === '/' && method === 'GET') {
-        return serveStatic(env, request);
+        return serveStaticOrInfo(env, request);
       }
       return new Response('Not Found', { status: 404 });
     }
 
-    const isDoh =
-      (method === 'POST' && headers.get('content-type') === CONTENT_TYPE_DNS) ||
-      (method === 'GET' && searchParams.has('dns')) ||
-      (method === 'GET' && headers.get('Accept') === CONTENT_TYPE_JSON);
-
-    if (isDoh) {
-      try {
-        return await handleDohRequest(request, env);
-      } catch (e) {
-        return new Response('DNS Service Error', { status: 500 });
-      }
+    try {
+      return await handleDoh(request, env, urlObj);
+    } catch (_) {
+      return new Response('DNS Service Error', { status: 500 });
     }
-
-    return serveStatic(env, request);
   }
 };
 
-// 7. Core DoH 处理主流程
-async function handleDohRequest(request, env) {
-  const { method, headers, url } = request;
-  const { searchParams } = new URL(url);
-  const customMap = getCustomDns(env);
-  const blockIP = env.BLOCK_IP || '0.0.0.0';
-
-  // --- JSON 格式 DNS 查询支持 ---
-  if (method === 'GET' && headers.get('Accept') === CONTENT_TYPE_JSON) {
-    const domain = searchParams.get('name');
-    if (domain) {
-      const lower = domain.toLowerCase();
-      if (customMap.has(lower)) {
-        return Response.json(buildJsonResponse(domain, customMap.get(lower)));
-      }
-    }
-    const bestTargets = getBestUpstreams(2);
-    const fetchPromises = bestTargets.map(target => {
-      const upstreamUrl = new URL(target.url);
-      searchParams.forEach((v, k) => upstreamUrl.searchParams.set(k, v));
-      const startTime = Date.now();
-      return fetch(upstreamUrl.toString(), { method: 'GET', headers: { 'Accept': CONTENT_TYPE_JSON } })
-        .then(async res => {
-          if (res.ok) {
-            updateUpstreamStat(target.url, Date.now() - startTime, true);
-            return res;
-          }
-          throw new Error();
-        })
-        .catch(err => {
-          updateUpstreamStat(target.url, 3000, false);
-          throw err;
-        });
-    });
-    return Promise.any(fetchPromises).catch(() => new Response('Upstream Timeout', { status: 504 }));
-  }
-
-  // --- Wireformat 二进制 DNS 报文处理 ---
-  let dnsBuffer = null;
-  let cacheKey = '';
-
-  if (method === 'GET' && searchParams.has('dns')) {
-    const b64 = searchParams.get('dns');
-    cacheKey = 'GET:' + b64;
-    dnsBuffer = base64ToUint8Array(b64).buffer;
-  } else if (method === 'POST' && headers.get('content-type') === CONTENT_TYPE_DNS) {
-    dnsBuffer = await request.arrayBuffer();
-    cacheKey = 'POST:' + arrayBufferToBase64(dnsBuffer);
-  } else {
-    return new Response('Bad Request', { status: 400 });
-  }
-
-  // 查内存缓存
-  const cachedResponse = getCache(cacheKey);
-  if (cachedResponse) {
-    return new Response(cachedResponse, {
-      status: 200,
-      headers: {
-        'Content-Type': CONTENT_TYPE_DNS,
-        'X-Cache': 'HIT-MEMORY'
-      }
-    });
-  }
-
-  // 检查自定义域名解析
-  if (dnsBuffer.byteLength >= 12) {
-    const view = new DataView(dnsBuffer);
-    const { name, endOffset } = decodeDnsQuestion(view);
-    if (name) {
-      const lower = name.toLowerCase();
-      if (customMap.has(lower)) {
-        const customIp = customMap.get(lower);
-        const wireResp = buildWireResponse(dnsBuffer, endOffset, customIp);
-        return new Response(wireResp, { headers: { 'Content-Type': CONTENT_TYPE_DNS } });
-      }
-    }
-  }
-
-  // 构建 ECS 数据
-  const clientIp = getClientIp(request);
-  const explicitEcs = (() => {
-    if (!ECS_ENABLED) return null;
-    const ecsRaw = searchParams.get('ecs');
-    if (!ecsRaw) return null;
-    const [ip, prefixStr] = ecsRaw.split('/');
-    if (!ip) return null;
-    const prefix = prefixStr != null ? Number(prefixStr) : defaultPrefixFor(ip);
-    return { ip, prefix };
-  })();
-  const autoEcs = (!explicitEcs && ECS_ENABLED && clientIp) ? { ip: clientIp, prefix: defaultPrefixFor(clientIp) } : null;
-  const ecs = explicitEcs || autoEcs || null;
-
-  // 注入二进制 ECS 报文
-  let finalBuffer = dnsBuffer;
-  if (ecs && ecs.ip) {
-    try {
-      let parsedEcs = parseEcs(dnsBuffer);
-      if (!parsedEcs) {
-        finalBuffer = injectEcsToWire(dnsBuffer, ecs).buffer;
-      }
-    } catch (e) {}
-  }
-
-  // 多上游竞速并发 Fetch
-  const bestTargets = getBestUpstreams(2);
-  const fetchPromises = bestTargets.map(target => {
-    const startTime = Date.now();
-    let upstreamUrl = target.url;
-    if (method === 'GET') {
-      const u = new URL(target.url);
-      u.searchParams.set('dns', searchParams.get('dns'));
-      upstreamUrl = u.toString();
-    }
-
-    return fetch(upstreamUrl, {
-      method: method,
-      headers: { 'Accept': CONTENT_TYPE_DNS, 'Content-Type': CONTENT_TYPE_DNS },
-      body: method === 'POST' ? finalBuffer : null,
-      signal: AbortSignal.timeout(3500)
-    }).then(async res => {
-      const duration = Date.now() - startTime;
-      if (res.ok && res.headers.get('content-type')?.includes(CONTENT_TYPE_DNS)) {
-        updateUpstreamStat(target.url, duration, true);
-        return { buffer: await res.arrayBuffer(), targetUrl: target.url };
-      }
-      updateUpstreamStat(target.url, duration, false);
-      throw new Error(`Status ${res.status}`);
-    }).catch(err => {
-      updateUpstreamStat(target.url, 3500, false);
-      throw err;
-    });
-  });
-
-  try {
-    const winner = await Promise.any(fetchPromises);
-    const responseBuffer = winner.buffer;
-    const ttl = parseTTLFromDNSResponse(new Uint8Array(responseBuffer)) || 60;
-
-    // 写入 LRU 缓存
-    setCache(cacheKey, responseBuffer, ttl);
-
-    return new Response(responseBuffer, {
-      status: 200,
-      headers: {
-        'Content-Type': CONTENT_TYPE_DNS,
-        'Cache-Control': `max-age=${ttl}`,
-        'X-DNS-Upstream': winner.targetUrl,
-        'X-Cache': 'MISS'
-      }
-    });
-  } catch (e) {
-    return new Response('Upstream DNS Failure', { status: 502 });
-  }
-}
-
-// 8. 静态页面回退/提示
-async function serveStatic(env, request) {
+async function serveStaticOrInfo(env, request) {
   if (env && env.ASSETS && typeof env.ASSETS.fetch === 'function') {
-    return env.ASSETS.fetch(request);
+    const res = await env.ASSETS.fetch(request);
+    if (res.status !== 404) return res;
   }
   return new Response(
-    '<!DOCTYPE html><html><head><meta charset="utf-8"><title>DoH Service</title></head>' +
-    '<body><h2>DoH Endpoint Ready</h2><p>Path: <code>' + DNS_PATH + '</code></p></body></html>',
+    `<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>DoH Endpoint</title></head>
+<body>
+  <h2>DoH Service Running</h2>
+  <p>Endpoint path: <code>${DNS_PATH}</code></p>
+  <p>Cache: In-Memory ARC (No KV) | EDNS (ECS): ${ECS_ENABLED ? 'Enabled' : 'Disabled'}</p>
+</body>
+</html>`,
     { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
   );
 }
 
-// --- 实用与协议编解码工具函数集 ---
+async function handleDoh(request, env, urlObj) {
+  const method = request.method.toUpperCase();
+  const accept = request.headers.get('Accept') || '';
+  const { searchParams } = urlObj;
+  const customMap = getCustomDnsMap(env);
 
-function base64ToUint8Array(base64) {
-  const binaryString = atob(base64.replace(/-/g, '+').replace(/_/g, '/'));
-  const bytes = new Uint8Array(binaryString.length);
-  for (let i = 0; i < binaryString.length; i++) bytes[i] = binaryString.charCodeAt(i);
-  return bytes;
+  // --- 分支 A：JSON 格式查询 ---
+  if (method === 'GET' && accept.includes(CONTENT_TYPE_JSON)) {
+    const qName = (searchParams.get('name') || '').toLowerCase().replace(/\.$/, '');
+    if (qName && customMap.has(qName)) {
+      return Response.json(buildJsonAResponse(searchParams.get('name'), customMap.get(qName)));
+    }
+
+    const targets = selectUpstreams(2);
+    const tasks = targets.map(async (target) => {
+      const start = Date.now();
+      const targetUrl = new URL(target.url);
+      searchParams.forEach((v, k) => targetUrl.searchParams.set(k, v));
+
+      try {
+        const resp = await fetch(targetUrl.toString(), {
+          method: 'GET',
+          headers: { Accept: CONTENT_TYPE_JSON },
+          signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)
+        });
+        const elapsed = Date.now() - start;
+        recordUpstreamResult(target.url, elapsed, resp.ok, resp.status);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        return resp;
+      } catch (err) {
+        recordUpstreamResult(target.url, UPSTREAM_TIMEOUT_MS, false, 0);
+        throw err;
+      }
+    });
+
+    try {
+      return await Promise.any(tasks);
+    } catch (_) {
+      return new Response('Upstream Timeout', { status: 504 });
+    }
+  }
+
+  // --- 分支 B：Wireformat 二进制 DNS 查询 ---
+  let dnsBuffer;
+  let rawBase64Dns = '';
+
+  if (method === 'GET' && searchParams.has('dns')) {
+    rawBase64Dns = searchParams.get('dns') || '';
+    try {
+      dnsBuffer = base64UrlToArrayBuffer(rawBase64Dns);
+    } catch (_) {
+      return new Response('Invalid base64 dns parameter', { status: 400 });
+    }
+  } else if (method === 'POST' && (request.headers.get('Content-Type') || '').includes(CONTENT_TYPE_DNS)) {
+    dnsBuffer = await request.arrayBuffer();
+  } else {
+    return new Response('Bad Request', { status: 400 });
+  }
+
+  if (!dnsBuffer || dnsBuffer.byteLength < 12) {
+    return new Response('Malformed DNS packet', { status: 400 });
+  }
+
+  // 解析问题段与 ECS 信息
+  const view = new DataView(dnsBuffer);
+  const { name: qName, qType, endOffset: questionEndOffset } = parseDnsQuestion(view);
+  const ecs = resolveEcs(request, searchParams);
+  const ecsTag = ecs && ecs.ip ? `${ecs.ip}/${ecs.prefix}` : 'no-ecs';
+
+  // 基于「问题域名 + 查询类型 + ECS 前缀」生成规范化缓存键（GET 与 POST 可共享命中）
+  const cacheKey = `${qName.toLowerCase()}|T:${qType}|ECS:${ecsTag}`;
+
+  const hit = arcGet(cacheKey);
+  if (hit) {
+    // 保留请求报文的 Transaction ID (前 2 字节)，其余复用缓存响应
+    const outBuf = cloneWithTransactionId(hit.data, view.getUint16(0));
+    return new Response(outBuf, {
+      status: 200,
+      headers: {
+        'Content-Type': CONTENT_TYPE_DNS,
+        'X-Cache': `HIT-${hit.tier}`
+      }
+    });
+  }
+
+  // 自定义域名 A 记录短路响应
+  if (qName && qType === 1 && customMap.has(qName.toLowerCase())) {
+    const wireResp = buildWireAResponse(dnsBuffer, questionEndOffset, customMap.get(qName.toLowerCase()));
+    return new Response(wireResp, {
+      status: 200,
+      headers: {
+        'Content-Type': CONTENT_TYPE_DNS,
+        'X-Cache': 'CUSTOM'
+      }
+    });
+  }
+
+  // 注入 EDNS ECS 选项（若原报文尚未包含 ECS）
+  let outboundBuffer = dnsBuffer;
+  if (ecs && ecs.ip && !hasEcsOption(dnsBuffer)) {
+    outboundBuffer = injectEcsOption(dnsBuffer, ecs);
+  }
+
+  // 多上游竞速（默认取最优 2 个；若全部处于惩罚期，则仅发 1 个减轻被限速节点压力）
+  const activeCandidates = selectUpstreams(2);
+  const allPenalized = activeCandidates.every((c) => c.penalized);
+  const raceTargets = allPenalized ? activeCandidates.slice(0, 1) : activeCandidates;
+
+  const racePromises = raceTargets.map(async (target) => {
+    const start = Date.now();
+    let reqUrl = target.url;
+    let body = null;
+
+    if (method === 'GET') {
+      const u = new URL(target.url);
+      u.searchParams.set('dns', arrayBufferToBase64Url(outboundBuffer));
+      reqUrl = u.toString();
+    } else {
+      body = outboundBuffer;
+    }
+
+    try {
+      const resp = await fetch(reqUrl, {
+        method,
+        headers: {
+          Accept: CONTENT_TYPE_DNS,
+          'Content-Type': CONTENT_TYPE_DNS
+        },
+        body,
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)
+      });
+
+      const elapsed = Date.now() - start;
+      const ct = resp.headers.get('Content-Type') || '';
+      const valid = resp.ok && ct.includes(CONTENT_TYPE_DNS);
+      recordUpstreamResult(target.url, elapsed, valid, resp.status);
+
+      if (!valid) {
+        throw new Error(`Upstream error: ${resp.status}`);
+      }
+
+      const buf = await resp.arrayBuffer();
+      if (buf.byteLength < 12) {
+        throw new Error('Empty DNS response');
+      }
+
+      return { buffer: buf, upstream: target.url };
+    } catch (err) {
+      recordUpstreamResult(target.url, UPSTREAM_TIMEOUT_MS, false, 0);
+      throw err;
+    }
+  });
+
+  try {
+    const winner = await Promise.any(racePromises);
+    const ttl = extractResponseTtl(new Uint8Array(winner.buffer));
+    arcPut(cacheKey, winner.buffer, ttl);
+
+    return new Response(winner.buffer, {
+      status: 200,
+      headers: {
+        'Content-Type': CONTENT_TYPE_DNS,
+        'Cache-Control': `max-age=${ttl}`,
+        'X-Cache': 'MISS',
+        'X-DNS-Upstream': winner.upstream
+      }
+    });
+  } catch (_) {
+    return new Response('All Upstream DNS Failed', { status: 502 });
+  }
 }
 
-function arrayBufferToBase64(buffer) {
-  let binary = '';
-  const bytes = new Uint8Array(buffer);
-  for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+// ==================== 6. 报文解析、TTL 与 EDNS (ECS) ====================
+function cloneWithTransactionId(srcBuffer, txId) {
+  const copy = srcBuffer.slice(0);
+  const dv = new DataView(copy);
+  dv.setUint16(0, txId);
+  return copy;
 }
 
-function getClientIp(request) {
-  const cf = request.headers.get('CF-Connecting-IP');
-  if (cf && /^[0-9a-fA-F:.]+$/.test(cf.trim())) return cf.trim();
-  const xff = request.headers.get('X-Forwarded-For');
-  if (xff) {
-    const first = xff.split(',')[0].trim();
-    if (/^[0-9a-fA-F:.]+$/.test(first)) return first;
+function parseDnsQuestion(view) {
+  const len = view.byteLength;
+  let offset = 12;
+  const labels = [];
+  let jumps = 0;
+
+  while (offset < len) {
+    const b = view.getUint8(offset);
+    if (b === 0) {
+      offset += 1;
+      break;
+    }
+    if ((b & 0xc0) === 0xc0) {
+      if (offset + 2 > len) return { name: labels.join('.'), qType: 1, endOffset: len };
+      if (++jumps > 10) return { name: labels.join('.'), qType: 1, endOffset: offset + 2 };
+      offset = ((b & 0x3f) << 8) | view.getUint8(offset + 1);
+      continue;
+    }
+    if (b > 63 || offset + 1 + b > len) {
+      return { name: labels.join('.'), qType: 1, endOffset: len };
+    }
+    let label = '';
+    for (let i = 0; i < b; i++) {
+      label += String.fromCharCode(view.getUint8(offset + 1 + i));
+    }
+    labels.push(label);
+    offset += 1 + b;
+  }
+
+  const qType = offset + 2 <= len ? view.getUint16(offset) : 1;
+  const endOffset = Math.min(len, offset + 4);
+  return { name: labels.join('.'), qType, endOffset };
+}
+
+function buildWireAResponse(reqBuffer, questionEndOffset, ipv4Str) {
+  const view = new DataView(reqBuffer);
+  const txId = view.getUint16(0);
+  const questionSlice = new Uint8Array(reqBuffer.slice(12, questionEndOffset));
+  const octets = ipv4Str.split('.').map((n) => Number(n) & 0xff);
+
+  // 标准响应头：QR=1, Opcode=0, RD=1, RA=1, QDCOUNT=1, ANCOUNT=1
+  const header = new Uint8Array(12);
+  const hv = new DataView(header.buffer);
+  hv.setUint16(0, txId);
+  hv.setUint16(2, 0x8180);
+  hv.setUint16(4, 1);
+  hv.setUint16(6, 1);
+
+  // 压缩指针指向偏移 12 (0xC00C)，TYPE=A(1)，CLASS=IN(1)，TTL=300，RDLENGTH=4
+  const answer = new Uint8Array([
+    0xc0, 0x0c,
+    0x00, 0x01,
+    0x00, 0x01,
+    0x00, 0x00, 0x01, 0x2c,
+    0x00, 0x04,
+    octets[0] || 0, octets[1] || 0, octets[2] || 0, octets[3] || 0
+  ]);
+
+  const out = new Uint8Array(header.length + questionSlice.length + answer.length);
+  out.set(header, 0);
+  out.set(questionSlice, header.length);
+  out.set(answer, header.length + questionSlice.length);
+  return out.buffer;
+}
+
+function extractResponseTtl(bytes) {
+  try {
+    if (bytes.length < 12) return 60;
+    const qdcount = (bytes[4] << 8) | bytes[5];
+    const ancount = (bytes[6] << 8) | bytes[7];
+    if (ancount === 0) return 30;
+
+    let off = 12;
+    for (let q = 0; q < qdcount && off < bytes.length; q++) {
+      while (off < bytes.length) {
+        const b = bytes[off];
+        if (b === 0) { off += 1; break; }
+        if ((b & 0xc0) === 0xc0) { off += 2; break; }
+        off += b + 1;
+      }
+      off += 4;
+    }
+
+    if (off + 10 <= bytes.length) {
+      if ((bytes[off] & 0xc0) === 0xc0) {
+        off += 2;
+      } else {
+        while (off < bytes.length && bytes[off] !== 0) off += bytes[off] + 1;
+        off += 1;
+      }
+      // 跳过 TYPE (2) + CLASS (2)
+      off += 4;
+      if (off + 4 <= bytes.length) {
+        const ttl = ((bytes[off] << 24) | (bytes[off + 1] << 16) | (bytes[off + 2] << 8) | bytes[off + 3]) >>> 0;
+        return ttl > 0 ? ttl : 60;
+      }
+    }
+  } catch (_) {}
+  return 60;
+}
+
+function resolveEcs(request, searchParams) {
+  if (!ECS_ENABLED) return null;
+
+  const paramEcs = searchParams.get('ecs');
+  if (paramEcs) {
+    const [ipPart, prefixPart] = paramEcs.split('/');
+    const ip = (ipPart || '').trim();
+    if (isValidIp(ip)) {
+      const maxP = ip.includes(':') ? 128 : 32;
+      const defaultP = ip.includes(':') ? ECS_PREFIX_V6 : ECS_PREFIX_V4;
+      const parsedP = prefixPart != null ? Number(prefixPart) : defaultP;
+      const prefix = Number.isFinite(parsedP) ? Math.max(0, Math.min(maxP, Math.floor(parsedP))) : defaultP;
+      return { ip, prefix };
+    }
+  }
+
+  const cfIp = (request.headers.get('CF-Connecting-IP') || '').trim();
+  if (isValidIp(cfIp)) {
+    return {
+      ip: cfIp,
+      prefix: cfIp.includes(':') ? ECS_PREFIX_V6 : ECS_PREFIX_V4
+    };
   }
   return null;
 }
 
-function defaultPrefixFor(ip) {
-  return ip.includes(':') ? ECS_DEFAULT_PREFIX_V6 : ECS_DEFAULT_PREFIX_V4;
-}
-
-function buildJsonResponse(name, ip, ttl = 3600) {
-  return {
-    Status: 0, TC: false, RD: true, RA: true, AD: false, CD: false,
-    Question: [{ name, type: 1 }],
-    Answer: [{ name, type: 1, TTL: ttl, data: ip }],
-  };
-}
-
-function decodeDnsQuestion(view) {
-  const len = view.byteLength;
-  if (len < 12) return { name: '', endOffset: 12 };
-  let labels = [], offset = 12, end = 12, jumps = 0;
-  while (true) {
-    if (offset >= len) return { name: labels.join('.'), endOffset: len };
-    const b = view.getUint8(offset);
-    if (b === 0) { offset++; end = offset; break; }
-    if ((b & 0xC0) === 0xC0) {
-      if (offset + 2 > len) return { name: labels.join('.'), endOffset: len };
-      if (++jumps > 10) return { name: labels.join('.'), endOffset: offset + 2 }; 
-      offset = ((b & 0x3F) << 8) | view.getUint8(offset + 1);
-      continue;
-    }
-    if (b > 63) return { name: labels.join('.'), endOffset: offset + 1 };
-    if (offset + 1 + b > len) return { name: labels.join('.'), endOffset: len };
-    try {
-      labels.push(String.fromCharCode(...new Uint8Array(view.buffer, view.byteOffset + offset + 1, b)));
-    } catch (e) {
-      labels.push('');
-    }
-    offset += 1 + b; end = offset;
+function isValidIp(ip) {
+  if (!ip) return false;
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(ip)) {
+    return ip.split('.').every((n) => Number(n) >= 0 && Number(n) <= 255);
   }
-  return { name: labels.join('.'), endOffset: end + 4 };
+  return /^[0-9a-fA-F:]+$/.test(ip) && ip.includes(':');
 }
 
-function buildWireResponse(reqBuffer, questionEndOffset, ip) {
-  const view = new DataView(reqBuffer);
-  const id = view.getUint16(0);
-  const questionBytes = reqBuffer.slice(12, questionEndOffset);
-  const [a, b, c, d] = ip.split('.').map(Number);
-  const answer = new Uint8Array([0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x0E, 0x10, 0x00, 0x04, a, b, c, d]);
-  const header = new Uint8Array(12);
-  const hv = new DataView(header.buffer);
-  hv.setUint16(0, id); hv.setUint16(2, 0x8180); hv.setUint16(4, 1); hv.setUint16(6, 1);
-  const response = new Uint8Array(12 + questionBytes.byteLength + answer.byteLength);
-  response.set(header, 0);
-  response.set(new Uint8Array(questionBytes), 12);
-  response.set(answer, 12 + questionBytes.byteLength);
-  return response.buffer;
-}
-
-function parseTTLFromDNSResponse(buf) {
-  try {
-    if (buf.length < 12) return 60;
-    const ancount = (buf[6] << 8) | buf[7];
-    if (ancount === 0) return 30;
-    let offset = 12;
-    const qdcount = (buf[4] << 8) | buf[5];
-    for (let i = 0; i < qdcount; i++) {
-      while (offset < buf.length) {
-        const len = buf[offset];
-        if (len === 0) { offset += 5; break; }
-        if ((len & 0xC0) === 0xC0) { offset += 6; break; }
-        offset += len + 1;
-      }
-    }
-    if (offset < buf.length) {
-      if ((buf[offset] & 0xC0) === 0xC0) {
-        offset += 2;
-      } else {
-        while (offset < buf.length && buf[offset] !== 0) offset += buf[offset] + 1;
-        offset += 1;
-      }
-      offset += 4;
-      if (offset + 4 <= buf.length) {
-        const ttl = (buf[offset] << 24) | (buf[offset + 1] << 16) | (buf[offset + 2] << 8) | buf[offset + 3];
-        return ttl > 0 ? ttl : 60;
-      }
-    }
-  } catch (e) {
-    return 60;
-  }
-  return 60;
-}
-
-// --- 二进制 EDNS (ECS) 逻辑处理 ---
-
-function ipToBytes(ip) {
-  if (!ip || typeof ip !== 'string') return new Uint8Array(4);
-  const trimmed = ip.trim();
-  if (trimmed.includes(':')) {
-    try {
-      let str = trimmed.includes('/') ? trimmed.split('/')[0] : trimmed;
-      const expand = (seg) => (seg === '' ? [] : seg.split(':').map(x => parseInt(x, 16) || 0));
-      const parts = str.split('::');
-      if (parts.length > 2) return new Uint8Array(16);
-      let left = parts[0] ? expand(parts[0]) : [];
-      let right = parts[1] ? expand(parts[1]) : [];
-      const zeros = Math.max(0, 8 - left.length - right.length);
-      const all = [...left, ...Array(zeros).fill(0), ...right];
-      const result = new Uint8Array(16);
-      for (let i = 0; i < 8; i++) {
-        result[i * 2] = (all[i] >> 8) & 0xff;
-        result[i * 2 + 1] = all[i] & 0xff;
-      }
-      return result;
-    } catch (e) {
-      return new Uint8Array(16);
-    }
-  }
-  const ps = trimmed.split('.').map(p => parseInt(p, 10));
-  if (ps.length !== 4 || ps.some(n => Number.isNaN(n) || n < 0 || n > 255)) return new Uint8Array(4);
-  return Uint8Array.from(ps);
-}
-
-function parseEcs(dnsBuffer) {
+function hasEcsOption(dnsBuffer) {
   const bytes = new Uint8Array(dnsBuffer);
   const view = new DataView(dnsBuffer);
   const len = bytes.byteLength;
-  if (len < 12) return null;
+  if (len < 12) return false;
+
   const qdcount = view.getUint16(4);
   const ancount = view.getUint16(6);
   const nscount = view.getUint16(8);
   const arcount = view.getUint16(10);
+  if (arcount === 0) return false;
 
   let off = 12;
   const skipName = () => {
-    if (off >= len) return;
-    const first = view.getUint8(off);
-    if ((first & 0xC0) === 0xC0) { off += 2; return; }
-    if (first === 0) { off += 1; return; }
     let jumps = 0;
-    while (off < len && bytes[off] !== 0) {
-      if ((bytes[off] & 0xC0) === 0xC0) { off += 2; break; }
-      off += bytes[off] + 1;
+    while (off < len) {
+      const b = bytes[off];
+      if (b === 0) { off += 1; return; }
+      if ((b & 0xc0) === 0xc0) { off += 2; return; }
+      off += b + 1;
       if (++jumps > 20) { off = len; return; }
     }
-    if (off < len && bytes[off] === 0) off += 1;
   };
 
   for (let i = 0; i < qdcount && off < len; i++) { skipName(); off += 4; }
   const skipRR = () => {
     skipName();
-    if (off + 8 > len) { off = len; return; }
-    off += 8;
-    if (off + 2 > len) { off = len; return; }
-    const rdlen = view.getUint16(off); off += 2;
-    if (off + rdlen > len) { off = len; return; }
-    off += rdlen;
+    if (off + 10 > len) { off = len; return; }
+    const rdlen = view.getUint16(off + 8);
+    off += 10 + rdlen;
   };
 
   for (let i = 0; i < ancount && off < len; i++) skipRR();
   for (let i = 0; i < nscount && off < len; i++) skipRR();
 
-  for (let i = 0; i < arcount && off < len; i++) {
+  for (let i = 0; i < arcount && off + 10 <= len; i++) {
     skipName();
-    if (off + 8 > len) break;
-    const type = view.getUint16(off); off += 2;
-    off += 6;
-    if (off + 2 > len) break;
-    const rdlen = view.getUint16(off); off += 2;
-    const rdEnd = off + rdlen;
-    if (type !== 41) { off = rdEnd; continue; }
-    let p = off;
-    while (p + 4 <= rdEnd && p + 4 <= len) {
-      const optCode = (bytes[p] << 8) | bytes[p + 1]; p += 2;
-      const optLen = (bytes[p] << 8) | bytes[p + 1]; p += 2;
-      const optEnd = p + optLen;
-      if (optCode === 8 && optLen >= 4) {
-        if (optEnd > rdEnd || optEnd > len) break;
-        const family = (bytes[p] << 8) | bytes[p + 1]; p += 2;
-        const srcPrefix = bytes[p]; p += 2;
-        if (family === 1 && optLen >= 8) {
-          return { ip: `${bytes[p]}.${bytes[p + 1]}.${bytes[p + 2]}.${bytes[p + 3]}`, prefix: srcPrefix, family: 1 };
-        }
+    if (off + 10 > len) break;
+    const rrType = view.getUint16(off);
+    const rdlen = view.getUint16(off + 8);
+    const rdataStart = off + 10;
+    const rdataEnd = rdataStart + rdlen;
+    if (rdataEnd > len) break;
+
+    if (rrType === 41) { // OPT RR
+      let p = rdataStart;
+      while (p + 4 <= rdataEnd) {
+        const optCode = view.getUint16(p);
+        const optLen = view.getUint16(p + 2);
+        if (optCode === 8) return true; // ECS option code = 8
+        p += 4 + optLen;
       }
-      p = optEnd;
     }
-    off = rdEnd;
+    off = rdataEnd;
   }
-  return null;
+  return false;
 }
 
-function concatBytes(arrays) {
-  const total = arrays.reduce((s, a) => s + (a ? a.byteLength : 0), 0);
-  const out = new Uint8Array(total);
-  let o = 0;
-  for (const a of arrays) { if (a && a.byteLength) { out.set(a, o); o += a.byteLength; } }
-  return out;
-}
-
-function buildEcsOptionPayload(ip, prefix) {
-  const isV6 = ip.includes(':');
-  const family = isV6 ? 2 : 1;
-  const addrBytes = ipToBytes(ip);
-  const addrLen = isV6 ? 16 : 4;
-  const optDataLen = 4 + addrLen;
-  const buf = new Uint8Array(4 + optDataLen);
-  const v = new DataView(buf.buffer);
-  v.setUint16(0, 8); v.setUint16(2, optDataLen);
-  v.setUint16(4, family);
-  buf[6] = prefix & 0xff; buf[7] = 0;
-  buf.set(addrBytes, 8);
-  return buf;
-}
-
-function injectEcsToWire(dnsBuffer, ecs) {
-  if (!ecs || !ecs.ip) return { buffer: dnsBuffer, hasEcs: false };
-  const bytes = new Uint8Array(dnsBuffer);
-  const len = bytes.byteLength;
-  if (len < 12) return { buffer: dnsBuffer, hasEcs: false };
-
-  try {
-    const ecsPayload = buildEcsOptionPayload(ecs.ip, ecs.prefix);
-    const head = new Uint8Array(11);
-    const hv = new DataView(head.buffer);
-    head[0] = 0; hv.setUint16(1, 41); hv.setUint16(3, 1232); hv.setUint32(5, 0);
-    hv.setUint16(9, ecsPayload.byteLength);
-
-    const optRr = concatBytes([head, ecsPayload]);
-    const out = new Uint8Array(len + optRr.byteLength);
-    out.set(bytes, 0);
-    out.set(optRr, len);
-    const view = new DataView(out.buffer);
-    const arcount = view.getUint16(10);
-    view.setUint16(10, arcount + 1);
-    return { buffer: out.buffer, hasEcs: true };
-  } catch (e) {
-    return { buffer: dnsBuffer, hasEcs: false };
-  }
-}
+function ipToAddressBytes(ip) {
+  if (ip.includes(':')) {
+    const parts = ip.split('::');
+    const expand = (s) => (s ? s.split(':').filter(Boolean).map((h) => parseInt(h, 16) & 0xffff) : []);
+    const left = expand(parts[0] || '');
+    const right = parts.length > 1 ? expand(parts[1] || '') : [];
+    const zeros = Math.max(0, 8 - left.length - right.length);
+    const words = [...left, ...new Array(zeros).fill(0), ...right].slice(0, 8);
+    const out = new Uint8Array(16);
+    for (let i = 0; i < 8; i++) {
+      out[i * 2] = (words[i] >> 8) & 0xff;
+  
