@@ -11,8 +11,10 @@ const ECS_DEFAULT_PREFIX_V6 = 56;                                           // I
 
 // 2. 上游 DoH 服务器池（按需增减）
 const UPSTREAM_DNS = [
-  'https://cloudflare-dns.com/dns-query',
-  'https://dns.google/dns-query'
+  'https://1.1.1.1/dns-query',
+  'https://8.8.8.8/dns-query',
+  'https://223.5.5.5/dns-query',
+  'https://1.12.12.12/dns-query'
 ];
 
 // 3. 上游健康度与延迟状态追踪
