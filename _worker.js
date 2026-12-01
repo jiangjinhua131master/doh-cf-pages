@@ -10,7 +10,7 @@ const ECS_PREFIX_V4 = 24;               // IPv4 默认掩码前缀
 const ECS_PREFIX_V6 = 56;               // IPv6 默认掩码前缀
 const UPSTREAM_TIMEOUT_MS = 3500;       // 单次上游请求超时 (ms)
 
-// 上游 DoH 池（包含 Cloudflare、Google、阿里云、腾讯云）
+// 上游 DoH 池（包含阿里云、腾讯云、Google 与 Cloudflare）
 const UPSTREAM_DNS = [
   'https://dns.alidns.com/dns-query',
   'https://doh.pub/dns-query',
@@ -27,13 +27,12 @@ const upstreamStats = UPSTREAM_DNS.map((url) => ({
 }));
 
 // ==================== 2. 纯内存 ARC 缓存（零 KV） ====================
-// ARC 维护四个逻辑列表：T1(近期访问一次)、T2(频繁访问 >=2 次)、B1(T1 淘汰幽灵记录)、B2(T2 淘汰幽灵记录)
 const ARC_CAPACITY = 1024;
-let pTarget = 0; // T1 目标大小自适应参数
-const arcT1 = new Map(); // key -> { data: ArrayBuffer, expireAt: number }
-const arcT2 = new Map(); // key -> { data: ArrayBuffer, expireAt: number }
-const arcB1 = new Set(); // 仅记录 key（幽灵淘汰历史）
-const arcB2 = new Set(); // 仅记录 key（幽灵淘汰历史）
+let pTarget = 0;
+const arcT1 = new Map();
+const arcT2 = new Map();
+const arcB1 = new Set();
+const arcB2 = new Set();
 
 function cleanupExpired(map, key) {
   const entry = map.get(key);
@@ -72,7 +71,6 @@ function replaceArc(inB2) {
 }
 
 function arcGet(key) {
-  // 命中 T1 -> 晋升至 T2
   const e1 = cleanupExpired(arcT1, key);
   if (e1) {
     arcT1.delete(key);
@@ -80,7 +78,6 @@ function arcGet(key) {
     return { data: e1.data, tier: 'ARC-T1->T2' };
   }
 
-  // 命中 T2 -> 刷新至 T2 最新位置
   const e2 = cleanupExpired(arcT2, key);
   if (e2) {
     arcT2.delete(key);
@@ -95,7 +92,6 @@ function arcPut(key, data, ttlSeconds) {
   const ttl = Math.max(10, Math.min(Number(ttlSeconds) || 60, 3600));
   const entry = { data, expireAt: Date.now() + ttl * 1000 };
 
-  // 若已在 T1 或 T2 中，直接更新
   if (arcT1.has(key)) {
     arcT1.delete(key);
     arcT1.set(key, entry);
@@ -107,7 +103,6 @@ function arcPut(key, data, ttlSeconds) {
     return;
   }
 
-  // 幽灵命中 B1：增大 pTarget，偏向近期性
   if (arcB1.has(key)) {
     const delta = Math.max(1, Math.floor(arcB2.size / Math.max(1, arcB1.size)));
     pTarget = Math.min(ARC_CAPACITY, pTarget + delta);
@@ -119,7 +114,6 @@ function arcPut(key, data, ttlSeconds) {
     return;
   }
 
-  // 幽灵命中 B2：减小 pTarget，偏向频次性
   if (arcB2.has(key)) {
     const delta = Math.max(1, Math.floor(arcB1.size / Math.max(1, arcB2.size)));
     pTarget = Math.max(0, pTarget - delta);
@@ -131,7 +125,6 @@ function arcPut(key, data, ttlSeconds) {
     return;
   }
 
-  // 全新缓存项：放入 T1
   const totalT1B1 = arcT1.size + arcB1.size;
   if (totalT1B1 >= ARC_CAPACITY) {
     if (arcT1.size < ARC_CAPACITY) {
@@ -159,9 +152,8 @@ function selectUpstreams(count = 2) {
   const now = Date.now();
   const scored = upstreamStats.map((item) => {
     const penalized = now < item.penaltyUntil;
-    // 惩罚期内大幅增加分值以避开限速/故障节点，但仍保留极小概率探测恢复
     const penaltyWeight = penalized ? 2500 + item.fails * 500 : item.fails * 120;
-    const jitter = Math.random() * 15; // 轻微抖动避免惊群
+    const jitter = Math.random() * 15;
     return {
       ...item,
       penalized,
@@ -170,17 +162,13 @@ function selectUpstreams(count = 2) {
   });
 
   scored.sort((a, b) => a.score - b.score);
-
-  // 确保至少选出 count 个（若全部处于惩罚期，则挑惩罚最早结束或延迟最低的）
-  const chosen = scored.slice(0, Math.min(count, scored.length));
-  return chosen;
+  return scored.slice(0, Math.min(count, scored.length));
 }
 
 function recordUpstreamResult(url, durationMs, ok, statusCode = 0) {
   const stat = upstreamStats.find((s) => s.url === url);
   if (!stat) return;
 
-  // 429、503 或网络异常均视为限速/不可用信号
   const isRateLimitedOrError = !ok || statusCode === 429 || statusCode === 503 || statusCode >= 500;
 
   if (!isRateLimitedOrError) {
@@ -192,7 +180,7 @@ function recordUpstreamResult(url, durationMs, ok, statusCode = 0) {
   } else {
     stat.fails += 1;
     const backoffMs = statusCode === 429
-      ? Math.min(stat.fails * 20000, 120000) // 429 限速更长退避
+      ? Math.min(stat.fails * 20000, 120000)
       : Math.min(stat.fails * 10000, 60000);
     stat.penaltyUntil = Date.now() + backoffMs;
   }
@@ -273,7 +261,6 @@ async function handleDoh(request, env, urlObj) {
   const { searchParams } = urlObj;
   const customMap = getCustomDnsMap(env);
 
-  // --- 分支 A：JSON 格式查询 ---
   if (method === 'GET' && accept.includes(CONTENT_TYPE_JSON)) {
     const qName = (searchParams.get('name') || '').toLowerCase().replace(/\.$/, '');
     if (qName && customMap.has(qName)) {
@@ -309,12 +296,10 @@ async function handleDoh(request, env, urlObj) {
     }
   }
 
-  // --- 分支 B：Wireformat 二进制 DNS 查询 ---
   let dnsBuffer;
-  let rawBase64Dns = '';
 
   if (method === 'GET' && searchParams.has('dns')) {
-    rawBase64Dns = searchParams.get('dns') || '';
+    const rawBase64Dns = searchParams.get('dns') || '';
     try {
       dnsBuffer = base64UrlToArrayBuffer(rawBase64Dns);
     } catch (_) {
@@ -330,18 +315,14 @@ async function handleDoh(request, env, urlObj) {
     return new Response('Malformed DNS packet', { status: 400 });
   }
 
-  // 解析问题段与 ECS 信息
   const view = new DataView(dnsBuffer);
   const { name: qName, qType, endOffset: questionEndOffset } = parseDnsQuestion(view);
   const ecs = resolveEcs(request, searchParams);
   const ecsTag = ecs && ecs.ip ? `${ecs.ip}/${ecs.prefix}` : 'no-ecs';
-
-  // 基于「问题域名 + 查询类型 + ECS 前缀」生成规范化缓存键（GET 与 POST 可共享命中）
   const cacheKey = `${qName.toLowerCase()}|T:${qType}|ECS:${ecsTag}`;
 
   const hit = arcGet(cacheKey);
   if (hit) {
-    // 保留请求报文的 Transaction ID (前 2 字节)，其余复用缓存响应
     const outBuf = cloneWithTransactionId(hit.data, view.getUint16(0));
     return new Response(outBuf, {
       status: 200,
@@ -352,7 +333,6 @@ async function handleDoh(request, env, urlObj) {
     });
   }
 
-  // 自定义域名 A 记录短路响应
   if (qName && qType === 1 && customMap.has(qName.toLowerCase())) {
     const wireResp = buildWireAResponse(dnsBuffer, questionEndOffset, customMap.get(qName.toLowerCase()));
     return new Response(wireResp, {
@@ -364,13 +344,11 @@ async function handleDoh(request, env, urlObj) {
     });
   }
 
-  // 注入 EDNS ECS 选项（若原报文尚未包含 ECS）
   let outboundBuffer = dnsBuffer;
   if (ecs && ecs.ip && !hasEcsOption(dnsBuffer)) {
     outboundBuffer = injectEcsOption(dnsBuffer, ecs);
   }
 
-  // 多上游竞速（默认取最优 2 个；若全部处于惩罚期，则仅发 1 个减轻被限速节点压力）
   const activeCandidates = selectUpstreams(2);
   const allPenalized = activeCandidates.every((c) => c.penalized);
   const raceTargets = allPenalized ? activeCandidates.slice(0, 1) : activeCandidates;
@@ -440,6 +418,19 @@ async function handleDoh(request, env, urlObj) {
 }
 
 // ==================== 6. 报文解析、TTL 与 EDNS (ECS) ====================
+function buildJsonAResponse(name, ip, ttl = 300) {
+  return {
+    Status: 0,
+    TC: false,
+    RD: true,
+    RA: true,
+    AD: false,
+    CD: false,
+    Question: [{ name, type: 1 }],
+    Answer: [{ name, type: 1, TTL: ttl, data: ip }]
+  };
+}
+
 function cloneWithTransactionId(srcBuffer, txId) {
   const copy = srcBuffer.slice(0);
   const dv = new DataView(copy);
@@ -487,7 +478,6 @@ function buildWireAResponse(reqBuffer, questionEndOffset, ipv4Str) {
   const questionSlice = new Uint8Array(reqBuffer.slice(12, questionEndOffset));
   const octets = ipv4Str.split('.').map((n) => Number(n) & 0xff);
 
-  // 标准响应头：QR=1, Opcode=0, RD=1, RA=1, QDCOUNT=1, ANCOUNT=1
   const header = new Uint8Array(12);
   const hv = new DataView(header.buffer);
   hv.setUint16(0, txId);
@@ -495,7 +485,6 @@ function buildWireAResponse(reqBuffer, questionEndOffset, ipv4Str) {
   hv.setUint16(4, 1);
   hv.setUint16(6, 1);
 
-  // 压缩指针指向偏移 12 (0xC00C)，TYPE=A(1)，CLASS=IN(1)，TTL=300，RDLENGTH=4
   const answer = new Uint8Array([
     0xc0, 0x0c,
     0x00, 0x01,
@@ -537,7 +526,6 @@ function extractResponseTtl(bytes) {
         while (off < bytes.length && bytes[off] !== 0) off += bytes[off] + 1;
         off += 1;
       }
-      // 跳过 TYPE (2) + CLASS (2)
       off += 4;
       if (off + 4 <= bytes.length) {
         const ttl = ((bytes[off] << 24) | (bytes[off + 1] << 16) | (bytes[off + 2] << 8) | bytes[off + 3]) >>> 0;
@@ -626,12 +614,12 @@ function hasEcsOption(dnsBuffer) {
     const rdataEnd = rdataStart + rdlen;
     if (rdataEnd > len) break;
 
-    if (rrType === 41) { // OPT RR
+    if (rrType === 41) {
       let p = rdataStart;
       while (p + 4 <= rdataEnd) {
         const optCode = view.getUint16(p);
         const optLen = view.getUint16(p + 2);
-        if (optCode === 8) return true; // ECS option code = 8
+        if (optCode === 8) return true;
         p += 4 + optLen;
       }
     }
@@ -651,4 +639,30 @@ function ipToAddressBytes(ip) {
     const out = new Uint8Array(16);
     for (let i = 0; i < 8; i++) {
       out[i * 2] = (words[i] >> 8) & 0xff;
-  
+      out[i * 2 + 1] = words[i] & 0xff;
+    }
+    return out;
+  }
+  return Uint8Array.from(ip.split('.').map((n) => Number(n) & 0xff));
+}
+
+function injectEcsOption(dnsBuffer, ecs) {
+  const isV6 = ecs.ip.includes(':');
+  const family = isV6 ? 2 : 1;
+  const srcPrefix = Math.max(0, Math.min(isV6 ? 128 : 32, ecs.prefix));
+  const addrBytes = ipToAddressBytes(ecs.ip);
+  const usedBytesCount = Math.ceil(srcPrefix / 8);
+  const truncatedAddr = new Uint8Array(usedBytesCount);
+
+  for (let i = 0; i < usedBytesCount; i++) {
+    let b = addrBytes[i] || 0;
+    const remBits = srcPrefix - i * 8;
+    if (remBits < 8) {
+      const mask = (0xff << (8 - remBits)) & 0xff;
+      b &= mask;
+    }
+    truncatedAddr[i] = b;
+  }
+
+  const ecsDataLen = 4 + truncatedAddr.length;
+  const optTotalLen = 4 + ecsDataLen
